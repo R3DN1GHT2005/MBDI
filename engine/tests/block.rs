@@ -1,6 +1,8 @@
 use isa::{decode_one, relocate_block};
 use mbdi_engine::translation::block::{BlockExit, build_block};
+#[cfg(all(windows, target_arch = "x86_64"))]
 use mbdi_engine::translation::cache::CodeCache;
+#[cfg(all(windows, target_arch = "x86_64"))]
 use platform_windows::executable::{CodeMemory, ExecutableCode, page_size};
 
 #[test]

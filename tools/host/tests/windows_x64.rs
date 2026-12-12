@@ -53,3 +53,82 @@ fn runs_a_region_through_the_shared_x64_adapter() -> std::io::Result<()> {
     assert_eq!(result, 0x1_0000_002A);
     Ok(())
 }
+
+#[test]
+fn observes_two_completed_x64_blocks_in_order() -> std::io::Result<()> {
+    use mbdi_engine::execution::dispatcher::{
+        DispatchEvent, DispatchObservation, GuestLocation,
+    };
+    use mbdi_host::windows_x64::run_x64_region_with_observations;
+    use mbdi_observer::ObservationBuffer;
+    use platform_windows::thread::current_thread_id;
+
+    #[repr(align(16))]
+    struct GuestStack([u64; 64]);
+
+    const START: u64 = 0x1000;
+    const SECOND: u64 = START + 12;
+    const STOP: u64 = START + 18;
+
+    let bytes = [
+        0x48, 0xB8, 0x29, 0, 0, 0, 1, 0, 0, 0, // +0: mov rax, 0x1_0000_0029
+        0xEB, 0x00,                             // +10: jmp +12
+        0x48, 0x83, 0xC0, 1,                   // +12: add rax, 1
+        0xEB, 0x00,                             // +16: jmp +18
+    ];
+
+    let region = CodeRegion {
+        start_address: START,
+        bitness: 64,
+        bytes: &bytes,
+    };
+
+    let mut stack = Box::new(GuestStack([0; 64]));
+    let stack_top = stack.0.as_mut_ptr().wrapping_add(stack.0.len()) as u64;
+    let guest = X64GuestState {
+        rsp: stack_top,
+        ..X64GuestState::default()
+    };
+
+    let run_thread_id = current_thread_id();
+    let mut callback_thread_ids = Vec::new();
+    let mut buffer = ObservationBuffer::new(2).map_err(std::io::Error::other)?;
+
+    // SAFETY: The fixture owns the guest stack, and both blocks use
+    // supported instructions and controlled exits.
+    let result = unsafe {
+        run_x64_region_with_observations(&region, guest, STOP, 2, |observation| {
+            callback_thread_ids.push(current_thread_id());
+            buffer.record(observation);
+        })
+    }?;
+
+    assert_eq!(result, 0x1_0000_002A);
+    assert_eq!(callback_thread_ids, [run_thread_id, run_thread_id]);
+    assert_eq!(buffer.dropped(), 0);
+    assert_eq!(
+        buffer.observations(),
+        &[
+            DispatchObservation {
+                sequence: 1,
+                event: DispatchEvent::BlockCompleted {
+                    location: GuestLocation {
+                        guest_ip: START,
+                        bitness: 64,
+                    },
+                },
+            },
+            DispatchObservation {
+                sequence: 2,
+                event: DispatchEvent::BlockCompleted {
+                    location: GuestLocation {
+                        guest_ip: SECOND,
+                        bitness: 64,
+                    },
+                },
+            },
+        ]
+    );
+
+    Ok(())
+}

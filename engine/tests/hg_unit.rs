@@ -183,3 +183,149 @@ fn preserves_the_selector_and_offset_of_a_direct_far_jump() -> std::io::Result<(
 
     Ok(())
 }
+
+#[test]
+fn rejects_missing_target_before_switching_guest_mode() {
+    use std::io;
+
+    use isa::decode_one;
+    use mbdi_engine::{
+        execution::dispatcher::{
+            BlockOutcome, CachedBlockRuntime, DispatchEvent, DispatchObservation, GuestLocation,
+            dispatch_cached_region_with_observations,
+        },
+        translation::{
+            block::BasicBlock,
+            cache::{CachedBlock, CodeCache},
+            source::{CodeImage, CodeRegion},
+        },
+    };
+    use mbdi_interfaces::code_memory::WritableCode;
+
+    const ENTRY_X86: GuestLocation = GuestLocation {
+        guest_ip: 0x1000,
+        bitness: 32,
+    };
+    const ENTRY_X64: GuestLocation = GuestLocation {
+        guest_ip: 0x2000,
+        bitness: 64,
+    };
+    const MISSING_X86: GuestLocation = GuestLocation {
+        guest_ip: 0x3000,
+        bitness: 32,
+    };
+
+    struct TestMemory;
+
+    impl WritableCode for TestMemory {
+        type Executable = Vec<u8>;
+
+        fn address(&self) -> u64 {
+            0x8000
+        }
+
+        fn publish(self, bytes: &[u8]) -> io::Result<Self::Executable> {
+            Ok(bytes.to_vec())
+        }
+    }
+
+    struct TestRuntime {
+        active_bitness: u32,
+    }
+
+    impl CachedBlockRuntime<Vec<u8>> for TestRuntime {
+        fn encode_block(
+            &self,
+            _block: &BasicBlock,
+            source: &[u8],
+            _cache_ip: u64,
+        ) -> io::Result<Vec<u8>> {
+            Ok(source.to_vec())
+        }
+
+        fn run_block(
+            &mut self,
+            location: GuestLocation,
+            _block: &CachedBlock<Vec<u8>>,
+        ) -> io::Result<BlockOutcome> {
+            assert_eq!(location.bitness, self.active_bitness);
+
+            let next = match location {
+                ENTRY_X86 => ENTRY_X64,
+                ENTRY_X64 => MISSING_X86,
+                _ => panic!("unexpected block: {location:?}"),
+            };
+
+            Ok(BlockOutcome::Continue(next))
+        }
+
+        fn switch_guest_mode(&mut self, from: GuestLocation, to: GuestLocation) -> io::Result<()> {
+            assert_eq!((from, to), (ENTRY_X86, ENTRY_X64));
+            self.active_bitness = to.bitness;
+            Ok(())
+        }
+    }
+
+    let regions = [
+        CodeRegion {
+            start_address: ENTRY_X86.guest_ip,
+            bitness: ENTRY_X86.bitness,
+            bytes: &[0xEB, 0x00],
+        },
+        CodeRegion {
+            start_address: ENTRY_X64.guest_ip,
+            bitness: ENTRY_X64.bitness,
+            bytes: &[0xEB, 0x00],
+        },
+    ];
+    let image = CodeImage {
+        entry: ENTRY_X86,
+        regions: &regions,
+    };
+    let mut cache = CodeCache::default();
+    let mut runtime = TestRuntime { active_bitness: 32 };
+    let mut observations = Vec::new();
+
+    let error = dispatch_cached_region_with_observations(
+        &image,
+        &mut cache,
+        4096,
+        decode_one,
+        |_| Ok(TestMemory),
+        &mut runtime,
+        |observation| observations.push(observation),
+    )
+    .expect_err("the missing x86 target must be rejected");
+
+    assert!(
+        error
+            .to_string()
+            .contains("invalid mode switch target 0x3000 in 32-bit mode"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(runtime.active_bitness, 64);
+    assert_eq!(
+        observations,
+        [
+            DispatchObservation {
+                sequence: 1,
+                event: DispatchEvent::BlockCompleted {
+                    location: ENTRY_X86,
+                },
+            },
+            DispatchObservation {
+                sequence: 2,
+                event: DispatchEvent::GuestModeChanged {
+                    from: ENTRY_X86,
+                    to: ENTRY_X64,
+                },
+            },
+            DispatchObservation {
+                sequence: 3,
+                event: DispatchEvent::BlockCompleted {
+                    location: ENTRY_X64,
+                },
+            },
+        ],
+    );
+}

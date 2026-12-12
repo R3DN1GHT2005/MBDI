@@ -3,12 +3,15 @@ use std::io;
 use isa::{decode_one, relocate_block};
 use mbdi_arch_runtime::x86_gate::{X86Gate, X86GuestState};
 use mbdi_engine::{
-    execution::dispatcher::{
-        BlockOutcome, CachedBlockRuntime, GuestLocation, dispatch_cached_region,
+    execution::{
+        dispatcher::{
+            BlockOutcome, CachedBlockRuntime, DispatchEvent, DispatchObservation, GuestLocation,
+        },
+        thread_state::ThreadState,
     },
     translation::{
         block::{BasicBlock, BlockExit},
-        cache::{CachedBlock, CodeCache},
+        cache::CachedBlock,
         encode::encode_dispatch_block,
         source::CodeRegion,
     },
@@ -97,6 +100,46 @@ pub unsafe fn run_x86_region(
     stop_ip: u64,
     max_blocks: usize,
 ) -> io::Result<u32> {
+    // SAFETY: This function has the same guest requirements as the observed run.
+    unsafe { run_x86_region_with_observer(region, guest, stop_ip, max_blocks, |_| {}) }
+}
+
+/// Executes a controlled x86 region and reports dispatch events.
+///
+/// # Safety
+/// The caller must meet the requirements of
+/// [`run_x86_region_with_observations`].
+pub unsafe fn run_x86_region_with_observer(
+    region: &CodeRegion<'_>,
+    guest: X86GuestState,
+    stop_ip: u64,
+    max_blocks: usize,
+    mut observe: impl FnMut(DispatchEvent),
+) -> io::Result<u32> {
+    // SAFETY: The caller guarantees the requirements of the observed run.
+    unsafe {
+        run_x86_region_with_observations(region, guest, stop_ip, max_blocks, |observation| {
+            observe(observation.event)
+        })
+    }
+}
+
+/// Executes a controlled x86 region and reports numbered observations.
+///
+/// The callback runs synchronously on the calling thread after the gate returns.
+///
+/// # Safety
+/// The caller must keep the guest stack and all memory used by the guest
+/// valid throughout the run, including during observer calls. Guest code
+/// must use the gate's supported integer state and reach the generated
+/// exits without faults or unwind.
+pub unsafe fn run_x86_region_with_observations(
+    region: &CodeRegion<'_>,
+    guest: X86GuestState,
+    stop_ip: u64,
+    max_blocks: usize,
+    observe: impl FnMut(DispatchObservation),
+) -> io::Result<u32> {
     if region.bitness != 32 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -108,19 +151,17 @@ pub unsafe fn run_x86_region(
         return Ok(guest.eax);
     }
 
-    let mut runtime = WindowsX86Runtime {
+    let runtime = WindowsX86Runtime {
         gate: X86Gate::new(guest),
         stop_ip,
         remaining_blocks: max_blocks,
     };
-    let mut cache = CodeCache::<ExecutableCode>::default();
 
-    dispatch_cached_region(
+    ThreadState::<ExecutableCode, _>::new(runtime).run(
         region,
-        &mut cache,
         page_size(),
         decode_one,
         CodeMemory::allocate,
-        &mut runtime,
+        observe,
     )
 }

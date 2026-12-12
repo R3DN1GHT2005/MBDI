@@ -1,3 +1,5 @@
+pub mod analysis;
+pub mod arch;
 pub mod code_memory;
 pub mod isa;
 

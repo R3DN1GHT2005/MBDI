@@ -6,12 +6,15 @@ use isa::{
 };
 use mbdi_arch_runtime::x64_gate::{X64Gate, X64GuestState};
 use mbdi_engine::{
-    execution::dispatcher::{
-        BlockOutcome, CachedBlockRuntime, GuestLocation, dispatch_cached_region,
+    execution::{
+        dispatcher::{
+            BlockOutcome, CachedBlockRuntime, DispatchEvent, DispatchObservation, GuestLocation,
+        },
+        thread_state::ThreadState,
     },
     translation::{
         block::{BasicBlock, BlockExit},
-        cache::{CachedBlock, CodeCache},
+        cache::CachedBlock,
         encode::encode_dispatch_block,
         source::CodeRegion,
     },
@@ -24,7 +27,7 @@ struct WindowsX64Runtime {
     remaining_blocks: usize,
 }
 
-impl CachedBlockRuntime<ExecutableCode> for WindowsX64Runtime {
+impl CachedBlockRuntime<ExecutableCode, u64> for WindowsX64Runtime {
     fn encode_block(
         &self,
         block: &BasicBlock,
@@ -96,7 +99,7 @@ impl CachedBlockRuntime<ExecutableCode> for WindowsX64Runtime {
         &mut self,
         location: GuestLocation,
         block: &CachedBlock<ExecutableCode>,
-    ) -> io::Result<BlockOutcome> {
+    ) -> io::Result<BlockOutcome<u64>> {
         if self.remaining_blocks == 0 {
             return Err(io::Error::other(format!(
                 "block budget exhausted at {:#x}",
@@ -111,8 +114,7 @@ impl CachedBlockRuntime<ExecutableCode> for WindowsX64Runtime {
 
         let next_ip = self.gate.next_guest_ip();
         if next_ip == self.stop_ip {
-            // The result is read from the full guest RAX by run_x64_region.
-            return Ok(BlockOutcome::Finished(0));
+            return Ok(BlockOutcome::Finished(self.gate.guest().rax));
         }
 
         Ok(BlockOutcome::Continue(GuestLocation {
@@ -135,6 +137,46 @@ pub unsafe fn run_x64_region(
     stop_ip: u64,
     max_blocks: usize,
 ) -> io::Result<u64> {
+    // SAFETY: This function has the same guest requirements as the observed run.
+    unsafe { run_x64_region_with_observer(region, guest, stop_ip, max_blocks, |_| {}) }
+}
+
+/// Executes a controlled x64 region and reports dispatch events.
+///
+/// # Safety
+/// The caller must meet the requirements of
+/// [`run_x64_region_with_observations`].
+pub unsafe fn run_x64_region_with_observer(
+    region: &CodeRegion<'_>,
+    guest: X64GuestState,
+    stop_ip: u64,
+    max_blocks: usize,
+    mut observe: impl FnMut(DispatchEvent),
+) -> io::Result<u64> {
+    // SAFETY: The caller guarantees the requirements of the observed run.
+    unsafe {
+        run_x64_region_with_observations(region, guest, stop_ip, max_blocks, |observation| {
+            observe(observation.event)
+        })
+    }
+}
+
+/// Executes a controlled x64 region and reports numbered observations.
+///
+/// The callback runs synchronously on the calling thread after the gate returns.
+///
+/// # Safety
+/// The caller must keep the guest stack and all memory used by the guest
+/// valid throughout the run, including during observer calls. Guest code
+/// must use the supported integer profile and reach the generated exits
+/// without faults, unwinding, reentrancy, or unmediated control transfers.
+pub unsafe fn run_x64_region_with_observations(
+    region: &CodeRegion<'_>,
+    guest: X64GuestState,
+    stop_ip: u64,
+    max_blocks: usize,
+    observe: impl FnMut(DispatchObservation),
+) -> io::Result<u64> {
     if region.bitness != 64 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -146,21 +188,17 @@ pub unsafe fn run_x64_region(
         return Ok(guest.rax);
     }
 
-    let mut runtime = WindowsX64Runtime {
+    let runtime = WindowsX64Runtime {
         gate: X64Gate::new(guest),
         stop_ip,
         remaining_blocks: max_blocks,
     };
-    let mut cache = CodeCache::<ExecutableCode>::default();
 
-    dispatch_cached_region(
+    ThreadState::<ExecutableCode, _>::new(runtime).run(
         region,
-        &mut cache,
         page_size(),
         decode_one,
         CodeMemory::allocate,
-        &mut runtime,
-    )?;
-
-    Ok(runtime.gate.guest().rax)
+        observe,
+    )
 }

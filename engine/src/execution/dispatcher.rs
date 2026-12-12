@@ -7,22 +7,21 @@ use crate::translation::{
 use mbdi_interfaces::{code_memory::WritableCode, isa::DecodedInstruction};
 use std::{fmt::Debug, io};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GuestLocation {
-    pub guest_ip: u64,
-    pub bitness: u32,
-}
+pub use mbdi_interfaces::{
+    analysis::{DispatchEvent, DispatchObservation},
+    arch::GuestLocation,
+};
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum BlockOutcome {
+pub enum BlockOutcome<T = u32> {
     Continue(GuestLocation),
-    Finished(u32),
+    Finished(T),
 }
 
-pub fn dispatch<E>(
+pub fn dispatch<E, T>(
     mut current: GuestLocation,
-    mut run_block: impl FnMut(GuestLocation) -> Result<BlockOutcome, E>,
-) -> Result<u32, E> {
+    mut run_block: impl FnMut(GuestLocation) -> Result<BlockOutcome<T>, E>,
+) -> Result<T, E> {
     loop {
         match run_block(current)? {
             BlockOutcome::Continue(next) => current = next,
@@ -67,14 +66,15 @@ where
     })
 }
 
-pub trait CachedBlockRuntime<C> {
+pub trait CachedBlockRuntime<C, T = u32> {
     fn encode_block(&self, block: &BasicBlock, source: &[u8], cache_ip: u64)
     -> io::Result<Vec<u8>>;
+
     fn run_block(
         &mut self,
         location: GuestLocation,
         block: &CachedBlock<C>,
-    ) -> io::Result<BlockOutcome>;
+    ) -> io::Result<BlockOutcome<T>>;
 
     fn switch_guest_mode(&mut self, from: GuestLocation, to: GuestLocation) -> io::Result<()> {
         Err(io::Error::new(
@@ -86,19 +86,78 @@ pub trait CachedBlockRuntime<C> {
         ))
     }
 }
-pub fn dispatch_cached_region<W, DecodeError>(
+
+pub fn dispatch_cached_region<W, DecodeError, T>(
+    source: &impl CodeSource,
+    cache: &mut CodeCache<W::Executable>,
+    page_size: usize,
+    decode_one: impl FnMut(&[u8], u32, u64) -> Result<DecodedInstruction, DecodeError>,
+    allocate: impl FnMut(usize) -> io::Result<W>,
+    runtime: &mut impl CachedBlockRuntime<W::Executable, T>,
+) -> io::Result<T>
+where
+    W: WritableCode,
+    DecodeError: Debug,
+{
+    dispatch_cached_region_with_observer(
+        source,
+        cache,
+        page_size,
+        decode_one,
+        allocate,
+        runtime,
+        |_| {},
+    )
+}
+
+pub fn dispatch_cached_region_with_observer<W, DecodeError, T>(
+    source: &impl CodeSource,
+    cache: &mut CodeCache<W::Executable>,
+    page_size: usize,
+    decode_one: impl FnMut(&[u8], u32, u64) -> Result<DecodedInstruction, DecodeError>,
+    allocate: impl FnMut(usize) -> io::Result<W>,
+    runtime: &mut impl CachedBlockRuntime<W::Executable, T>,
+    mut observe: impl FnMut(DispatchEvent),
+) -> io::Result<T>
+where
+    W: WritableCode,
+    DecodeError: Debug,
+{
+    dispatch_cached_region_with_observations(
+        source,
+        cache,
+        page_size,
+        decode_one,
+        allocate,
+        runtime,
+        |observation| observe(observation.event),
+    )
+}
+
+pub fn dispatch_cached_region_with_observations<W, DecodeError, T>(
     source: &impl CodeSource,
     cache: &mut CodeCache<W::Executable>,
     page_size: usize,
     mut decode_one: impl FnMut(&[u8], u32, u64) -> Result<DecodedInstruction, DecodeError>,
     mut allocate: impl FnMut(usize) -> io::Result<W>,
-    runtime: &mut impl CachedBlockRuntime<W::Executable>,
-) -> io::Result<u32>
+    runtime: &mut impl CachedBlockRuntime<W::Executable, T>,
+    mut observe: impl FnMut(DispatchObservation),
+) -> io::Result<T>
 where
     W: WritableCode,
     DecodeError: Debug,
 {
-    dispatch(source.entry(), |location| -> io::Result<BlockOutcome> {
+    let mut sequence = 0_u64;
+    let mut emit = |event| -> io::Result<()> {
+        sequence = sequence
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("dispatch observation sequence exhausted"))?;
+
+        observe(DispatchObservation { sequence, event });
+        Ok(())
+    };
+
+    dispatch(source.entry(), |location| -> io::Result<BlockOutcome<T>> {
         let bytes = source.bytes_at(location).map_err(|error| {
             io::Error::other(format!(
                 "code fetch failed at {:#x} in {}-bit mode: {error:?}",
@@ -121,6 +180,7 @@ where
         )?;
 
         let outcome = runtime.run_block(location, block)?;
+        emit(DispatchEvent::BlockCompleted { location })?;
 
         if let BlockOutcome::Continue(next) = &outcome
             && next.bitness != location.bitness
@@ -132,7 +192,18 @@ where
                 ));
             }
 
+            source.bytes_at(*next).map_err(|error| {
+                io::Error::other(format!(
+                    "invalid mode switch target {:#x} in {}-bit mode: {error:?}",
+                    next.guest_ip, next.bitness,
+                ))
+            })?;
+
             runtime.switch_guest_mode(location, *next)?;
+            emit(DispatchEvent::GuestModeChanged {
+                from: location,
+                to: *next,
+            })?;
         }
 
         Ok(outcome)
