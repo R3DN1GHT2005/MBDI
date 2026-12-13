@@ -4,22 +4,33 @@ fn dispatch_keeps_x86_and_x64_blocks_separate_at_the_same_address() -> std::io::
 
     use isa::decode_one;
     use mbdi_engine::{
-        execution::dispatcher::{
-            BlockOutcome, CachedBlockRuntime, FlatCodeSegment, GuestLocation,
-            dispatch_cached_region, resolve_flat_far_jump, resolve_flat_far_return64_to_x86,
+        execution::{
+            dispatcher::{
+                BlockOutcome, CachedBlockRuntime, DispatchEvent, FlatCodeSegment, GuestLocation,
+                resolve_flat_far_jump, resolve_flat_far_return64_to_x86,
+            },
+            thread_state::ThreadState,
         },
         translation::{
             block::{BasicBlock, BlockExit},
-            cache::{CachedBlock, CodeCache},
+            cache::CachedBlock,
             source::{CodeImage, CodeRegion},
         },
     };
     use mbdi_interfaces::code_memory::WritableCode;
 
     const IP: u64 = 0x1000;
+    const X86: GuestLocation = GuestLocation {
+        guest_ip: IP,
+        bitness: 32,
+    };
+    const X64: GuestLocation = GuestLocation {
+        guest_ip: IP,
+        bitness: 64,
+    };
+
     const X64_SELECTOR: u16 = 0x1234;
     const X86_SELECTOR: u16 = 0x2344;
-
     const SEGMENTS: [FlatCodeSegment; 2] = [
         FlatCodeSegment {
             selector: X64_SELECTOR,
@@ -45,17 +56,15 @@ fn dispatch_keeps_x86_and_x64_blocks_separate_at_the_same_address() -> std::io::
         }
     }
 
-    #[derive(Default)]
-    struct TestRuntime {
-        translations: Cell<usize>,
-        visits: Vec<(u32, u8)>,
+    struct TestRuntime<'a> {
+        translations: &'a Cell<usize>,
+        visits: &'a mut Vec<(u32, u8)>,
         active_bitness: u32,
-        switches: Vec<(u32, u32)>,
         return_stack: [u8; 16],
         stack_cursor: usize,
     }
 
-    impl CachedBlockRuntime<Vec<u8>> for TestRuntime {
+    impl CachedBlockRuntime<Vec<u8>> for TestRuntime<'_> {
         fn encode_block(
             &self,
             _block: &BasicBlock,
@@ -68,7 +77,6 @@ fn dispatch_keeps_x86_and_x64_blocks_separate_at_the_same_address() -> std::io::
 
         fn switch_guest_mode(&mut self, from: GuestLocation, to: GuestLocation) -> io::Result<()> {
             assert_eq!(self.active_bitness, from.bitness);
-            self.switches.push((from.bitness, to.bitness));
             self.active_bitness = to.bitness;
             Ok(())
         }
@@ -94,21 +102,18 @@ fn dispatch_keeps_x86_and_x64_blocks_separate_at_the_same_address() -> std::io::
                     self.stack_cursor += consumed;
                     Ok(BlockOutcome::Continue(next))
                 }
-                (3, BlockExit::DirectFarJump { .. }) => Ok(BlockOutcome::Finished(0)),
+                (3, BlockExit::DirectFarJump { .. }) => {
+                    assert_eq!(self.active_bitness, 32);
+                    assert_eq!(self.stack_cursor, self.return_stack.len());
+                    Ok(BlockOutcome::Finished(0))
+                }
                 _ => Err(io::Error::other("unexpected mixed-mode test exit")),
             }
         }
     }
 
-    let x86 = [
-        0xB8, 32, 0, 0, 0, // mov eax, 32
-        0xEA, 0x00, 0x10, 0, 0, 0x34, 0x12, // jmp far 0x1234:0x1000
-    ];
-    let x64 = [
-        0xB8, 64, 0, 0, 0, // mov eax, 64
-        0x48, 0xCB, // retfq
-    ];
-
+    let x86 = [0xB8, 32, 0, 0, 0, 0xEA, 0x00, 0x10, 0, 0, 0x34, 0x12];
+    let x64 = [0xB8, 64, 0, 0, 0, 0x48, 0xCB];
     let regions = [
         CodeRegion {
             start_address: IP,
@@ -122,10 +127,7 @@ fn dispatch_keeps_x86_and_x64_blocks_separate_at_the_same_address() -> std::io::
         },
     ];
     let image = CodeImage {
-        entry: GuestLocation {
-            guest_ip: IP,
-            bitness: 32,
-        },
+        entry: X86,
         regions: &regions,
     };
 
@@ -133,27 +135,38 @@ fn dispatch_keeps_x86_and_x64_blocks_separate_at_the_same_address() -> std::io::
     return_stack[..8].copy_from_slice(&IP.to_le_bytes());
     return_stack[8..].copy_from_slice(&u64::from(X86_SELECTOR).to_le_bytes());
 
-    let mut cache = CodeCache::default();
-    let mut runtime = TestRuntime {
+    let translations = Cell::new(0);
+    let mut visits = Vec::new();
+    let mut observations = Vec::new();
+    let runtime = TestRuntime {
+        translations: &translations,
+        visits: &mut visits,
         active_bitness: 32,
         return_stack,
-        ..TestRuntime::default()
+        stack_cursor: 0,
     };
 
-    dispatch_cached_region(
+    let result = ThreadState::<Vec<u8>, _>::new(runtime).run(
         &image,
-        &mut cache,
         4096,
         decode_one,
         |_| Ok(TestMemory),
-        &mut runtime,
+        |observation| observations.push((observation.sequence, observation.event)),
     )?;
 
-    assert_eq!(runtime.visits, [(32, 32), (64, 64), (32, 32)]);
-    assert_eq!(runtime.translations.get(), 2);
-    assert_eq!(runtime.switches, [(32, 64), (64, 32)]);
-    assert_eq!(runtime.active_bitness, 32);
-    assert_eq!(runtime.stack_cursor, 16);
+    assert_eq!(result, 0);
+    assert_eq!(visits, [(32, 32), (64, 64), (32, 32)]);
+    assert_eq!(translations.get(), 2);
+    assert_eq!(
+        observations,
+        [
+            (1, DispatchEvent::BlockCompleted { location: X86 }),
+            (2, DispatchEvent::GuestModeChanged { from: X86, to: X64 }),
+            (3, DispatchEvent::BlockCompleted { location: X64 }),
+            (4, DispatchEvent::GuestModeChanged { from: X64, to: X86 }),
+            (5, DispatchEvent::BlockCompleted { location: X86 }),
+        ],
+    );
 
     Ok(())
 }
@@ -328,4 +341,124 @@ fn rejects_missing_target_before_switching_guest_mode() {
             },
         ],
     );
+}
+
+#[test]
+fn fetches_the_mode_switch_target_once() -> std::io::Result<()> {
+    use std::{cell::Cell, io};
+
+    use isa::decode_one;
+    use mbdi_engine::{
+        execution::{
+            dispatcher::{BlockOutcome, CachedBlockRuntime, GuestLocation},
+            thread_state::ThreadState,
+        },
+        translation::{
+            block::BasicBlock,
+            cache::CachedBlock,
+            source::{CodeSource, SourceError},
+        },
+    };
+    use mbdi_interfaces::code_memory::WritableCode;
+
+    const X86: GuestLocation = GuestLocation {
+        guest_ip: 0x1000,
+        bitness: 32,
+    };
+    const X64: GuestLocation = GuestLocation {
+        guest_ip: 0x2000,
+        bitness: 64,
+    };
+
+    #[derive(Default)]
+    struct CountingSource {
+        x64_fetches: Cell<usize>,
+    }
+
+    impl CodeSource for CountingSource {
+        fn entry(&self) -> GuestLocation {
+            X86
+        }
+
+        fn bytes_at(&self, location: GuestLocation) -> Result<&[u8], SourceError> {
+            match location {
+                X86 => Ok(&[0xEB, 0x00]),
+                X64 => {
+                    self.x64_fetches.set(self.x64_fetches.get() + 1);
+                    Ok(&[0xEB, 0x00])
+                }
+                _ => Err(SourceError::AddressOutsideRegion),
+            }
+        }
+    }
+
+    struct TestMemory;
+
+    impl WritableCode for TestMemory {
+        type Executable = Vec<u8>;
+
+        fn address(&self) -> u64 {
+            0x8000
+        }
+
+        fn publish(self, bytes: &[u8]) -> io::Result<Self::Executable> {
+            Ok(bytes.to_vec())
+        }
+    }
+
+    struct TestRuntime<'a> {
+        active: GuestLocation,
+        x64_fetches: &'a Cell<usize>,
+    }
+
+    impl CachedBlockRuntime<Vec<u8>> for TestRuntime<'_> {
+        fn encode_block(
+            &self,
+            _block: &BasicBlock,
+            source: &[u8],
+            _cache_ip: u64,
+        ) -> io::Result<Vec<u8>> {
+            Ok(source.to_vec())
+        }
+
+        fn run_block(
+            &mut self,
+            location: GuestLocation,
+            _block: &CachedBlock<Vec<u8>>,
+        ) -> io::Result<BlockOutcome> {
+            assert_eq!(location, self.active);
+
+            match location {
+                X86 => Ok(BlockOutcome::Continue(X64)),
+                X64 => Ok(BlockOutcome::Finished(42)),
+                _ => panic!("unexpected guest location: {location:?}"),
+            }
+        }
+
+        fn switch_guest_mode(&mut self, from: GuestLocation, to: GuestLocation) -> io::Result<()> {
+            assert_eq!((from, to), (X86, X64));
+            assert_eq!(self.x64_fetches.get(), 1);
+            self.active = to;
+            Ok(())
+        }
+    }
+
+    let source = CountingSource::default();
+    let runtime = TestRuntime {
+        active: X86,
+        x64_fetches: &source.x64_fetches,
+    };
+
+    let result = ThreadState::<Vec<u8>, _>::new(runtime).run(
+        &source,
+        4096,
+        decode_one,
+        |_| Ok(TestMemory),
+        |_| {},
+    )?;
+
+    assert_eq!(result, 42);
+    assert_eq!(source.x64_fetches.get(), 1);
+
+    Ok(())
 }

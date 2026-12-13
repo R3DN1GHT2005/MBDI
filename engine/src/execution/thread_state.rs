@@ -1,8 +1,10 @@
-use std::{fmt::Debug,io};
+use std::{
+    fmt::{self, Debug},
+    io,
+};
 
 use mbdi_interfaces::{
-    analysis::DispatchObservation,
-    code_memory::WritableCode,
+    analysis::DispatchObservation, arch::GuestLocation, code_memory::WritableCode,
     isa::DecodedInstruction,
 };
 
@@ -48,3 +50,19 @@ impl<C, R> ThreadState<C, R> {
         )
     }
 }
+
+#[derive(Debug)]
+pub struct BlockBudgetExhausted {
+    pub location: GuestLocation,
+}
+
+impl fmt::Display for BlockBudgetExhausted {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "block budget exhaused at {:#x} in {}-bit mode",
+            self.location.guest_ip, self.location.bitness
+        )
+    }
+}
+impl std::error::Error for BlockBudgetExhausted {}

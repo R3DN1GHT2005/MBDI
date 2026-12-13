@@ -1,3 +1,4 @@
+use super::thread_state::BlockBudgetExhausted;
 use crate::translation::{
     block::BasicBlock,
     cache::{CachedBlock, CodeCache},
@@ -9,7 +10,7 @@ use std::{fmt::Debug, io};
 
 pub use mbdi_interfaces::{
     analysis::{DispatchEvent, DispatchObservation},
-    arch::GuestLocation,
+    arch::{GuestLocation, GuestThreadId},
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -75,6 +76,10 @@ pub trait CachedBlockRuntime<C, T = u32> {
         location: GuestLocation,
         block: &CachedBlock<C>,
     ) -> io::Result<BlockOutcome<T>>;
+
+    fn guest_thread_id(&self) -> Option<GuestThreadId> {
+        None
+    }
 
     fn switch_guest_mode(&mut self, from: GuestLocation, to: GuestLocation) -> io::Result<()> {
         Err(io::Error::new(
@@ -157,13 +162,31 @@ where
         Ok(())
     };
 
-    dispatch(source.entry(), |location| -> io::Result<BlockOutcome<T>> {
+    let entry = source.entry();
+    if let Some(thread_id) = runtime.guest_thread_id() {
+        emit(DispatchEvent::RunStarted { thread_id, entry })?;
+    }
+
+    let mut pending_switch_from: Option<GuestLocation> = None;
+
+    dispatch(entry, |location| -> io::Result<BlockOutcome<T>> {
+        let switch_from = pending_switch_from.take();
         let bytes = source.bytes_at(location).map_err(|error| {
+            let context = if switch_from.is_some() {
+                "invalid mode switch target"
+            } else {
+                "code fetch failed at"
+            };
             io::Error::other(format!(
-                "code fetch failed at {:#x} in {}-bit mode: {error:?}",
+                "{context} {:#x} in {}-bit mode: {error:?}",
                 location.guest_ip, location.bitness,
             ))
         })?;
+
+        if let Some(from) = switch_from {
+            runtime.switch_guest_mode(from, location)?;
+            emit(DispatchEvent::GuestModeChanged { from, to: location })?;
+        }
 
         let block = prepare_block_with_encoder(
             cache,
@@ -179,7 +202,20 @@ where
             |block, bytes, cache_ip| runtime.encode_block(block, bytes, cache_ip),
         )?;
 
-        let outcome = runtime.run_block(location, block)?;
+        let outcome = match runtime.run_block(location, block) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                if let Some(exhausted) = error
+                    .get_ref()
+                    .and_then(|cause| cause.downcast_ref::<BlockBudgetExhausted>())
+                {
+                    emit(DispatchEvent::BudgetExhausted {
+                        location: exhausted.location,
+                    })?;
+                }
+                return Err(error);
+            }
+        };
         emit(DispatchEvent::BlockCompleted { location })?;
 
         if let BlockOutcome::Continue(next) = &outcome
@@ -192,18 +228,7 @@ where
                 ));
             }
 
-            source.bytes_at(*next).map_err(|error| {
-                io::Error::other(format!(
-                    "invalid mode switch target {:#x} in {}-bit mode: {error:?}",
-                    next.guest_ip, next.bitness,
-                ))
-            })?;
-
-            runtime.switch_guest_mode(location, *next)?;
-            emit(DispatchEvent::GuestModeChanged {
-                from: location,
-                to: *next,
-            })?;
+            pending_switch_from = Some(location);
         }
 
         Ok(outcome)

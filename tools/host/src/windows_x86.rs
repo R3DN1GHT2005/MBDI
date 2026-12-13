@@ -6,8 +6,9 @@ use mbdi_engine::{
     execution::{
         dispatcher::{
             BlockOutcome, CachedBlockRuntime, DispatchEvent, DispatchObservation, GuestLocation,
+            GuestThreadId,
         },
-        thread_state::ThreadState,
+        thread_state::{BlockBudgetExhausted, ThreadState},
     },
     translation::{
         block::{BasicBlock, BlockExit},
@@ -16,15 +17,22 @@ use mbdi_engine::{
         source::CodeRegion,
     },
 };
-use platform_windows::executable::{CodeMemory, ExecutableCode, page_size};
+use platform_windows::{
+    executable::{CodeMemory, ExecutableCode, page_size},
+    thread::current_thread_id,
+};
 
 struct WindowsX86Runtime {
     gate: X86Gate,
     stop_ip: u64,
-    remaining_blocks: usize,
+    remaining_blocks: Option<usize>,
 }
 
 impl CachedBlockRuntime<ExecutableCode> for WindowsX86Runtime {
+    fn guest_thread_id(&self) -> Option<GuestThreadId> {
+        Some(GuestThreadId(current_thread_id()))
+    }
+
     fn encode_block(
         &self,
         block: &BasicBlock,
@@ -65,16 +73,14 @@ impl CachedBlockRuntime<ExecutableCode> for WindowsX86Runtime {
             return Err(io::Error::other("expected a direct x86 jump"));
         };
 
-        if self.remaining_blocks == 0 {
-            return Err(io::Error::other(format!(
-                "block budget exhausted at {:#x}",
-                location.guest_ip,
-            )));
+        if let Some(remaining) = &mut self.remaining_blocks {
+            *remaining = remaining
+                .checked_sub(1)
+                .ok_or_else(|| io::Error::other(BlockBudgetExhausted { location }))?;
         }
-        self.remaining_blocks -= 1;
 
-        // SAFETY: run_x86_region owns this gate and its matching cache.
-        // Its caller supplies guest code and memory valid for the gate.
+        // SAFETY: The thread state owns this gate and its matching cache.
+        // The caller supplies guest code and memory valid for the gate.
         unsafe { self.gate.run(block.code.address()) }?;
 
         if *target == self.stop_ip {
@@ -126,7 +132,8 @@ pub unsafe fn run_x86_region_with_observer(
 
 /// Executes a controlled x86 region and reports numbered observations.
 ///
-/// The callback runs synchronously on the calling thread after the gate returns.
+/// Pass a block limit or `None` to run without an execution budget.
+/// Callbacks run synchronously on the calling thread.
 ///
 /// # Safety
 /// The caller must keep the guest stack and all memory used by the guest
@@ -137,7 +144,7 @@ pub unsafe fn run_x86_region_with_observations(
     region: &CodeRegion<'_>,
     guest: X86GuestState,
     stop_ip: u64,
-    max_blocks: usize,
+    max_blocks: impl Into<Option<usize>>,
     observe: impl FnMut(DispatchObservation),
 ) -> io::Result<u32> {
     if region.bitness != 32 {
@@ -154,7 +161,7 @@ pub unsafe fn run_x86_region_with_observations(
     let runtime = WindowsX86Runtime {
         gate: X86Gate::new(guest),
         stop_ip,
-        remaining_blocks: max_blocks,
+        remaining_blocks: max_blocks.into(),
     };
 
     ThreadState::<ExecutableCode, _>::new(runtime).run(
