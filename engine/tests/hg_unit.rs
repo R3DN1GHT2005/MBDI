@@ -5,9 +5,9 @@ fn dispatch_keeps_x86_and_x64_blocks_separate_at_the_same_address() -> std::io::
     use isa::decode_one;
     use mbdi_engine::{
         execution::{
-            dispatcher::{
-                BlockOutcome, CachedBlockRuntime, DispatchEvent, FlatCodeSegment, GuestLocation,
-                resolve_flat_far_jump, resolve_flat_far_return64_to_x86,
+            dispatcher::{BlockOutcome, CachedBlockRuntime, DispatchEvent, GuestLocation},
+            mixed_mode::{
+                FlatCodeSegment, resolve_flat_far_jump, resolve_flat_far_return64_to_x86,
             },
             thread_state::ThreadState,
         },

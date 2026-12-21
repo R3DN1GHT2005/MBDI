@@ -9,7 +9,8 @@ use mbdi_host::windows_x86::run_x86_region_with_observations;
 
 #[test]
 fn carries_the_guest_stack_across_two_x86_blocks() -> std::io::Result<()> {
-    use mbdi_engine::execution::dispatcher::GuestThreadId;
+    use mbdi_engine::{execution::dispatcher::GuestThreadId, translation::source::CodeImage};
+    use mbdi_host::windows_x86::run_x86_source_with_observations;
     use platform_windows::thread::current_thread_id;
 
     const START: u64 = 0x1000;
@@ -17,6 +18,7 @@ fn carries_the_guest_stack_across_two_x86_blocks() -> std::io::Result<()> {
     const STOP: u64 = 0x100E;
 
     let bytes = [
+        0xCC, // Padding before the explicit guest entry.
         0xB8, 40, 0, 0, 0,    // 0x1000: mov eax, 40
         0x50, // 0x1005: push eax
         0xEB, 0,    // 0x1006: jmp 0x1008
@@ -25,10 +27,16 @@ fn carries_the_guest_stack_across_two_x86_blocks() -> std::io::Result<()> {
         0xEB, 0, // 0x100C: jmp 0x100E
     ];
 
-    let region = CodeRegion {
-        start_address: START,
-        bitness: 32,
-        bytes: &bytes,
+    let source = CodeImage {
+        entry: GuestLocation {
+            guest_ip: START,
+            bitness: 32,
+        },
+        regions: &[CodeRegion {
+            start_address: START - 1,
+            bitness: 32,
+            bytes: &bytes,
+        }],
     };
 
     let mut stack = Box::new([0_u32; 512]);
@@ -43,7 +51,7 @@ fn carries_the_guest_stack_across_two_x86_blocks() -> std::io::Result<()> {
 
     // SAFETY: The fixture owns its guest stack and uses one balanced push/pop.
     let result = unsafe {
-        run_x86_region_with_observations(&region, guest, STOP, None, |observation| {
+        run_x86_source_with_observations(&source, guest, STOP, None, |observation| {
             observations.push(observation);
         })
     }?;

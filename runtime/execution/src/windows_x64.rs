@@ -1,8 +1,12 @@
+//! Controlled 64-bit integer execution. Branches, calls and returns pass
+//! through the dispatcher, even when the destination is already cached.
+//! Calls and returns use 64-bit guest stack slots. Far transfers are unsupported.
+
 use std::io;
 
 use isa::{
-    decode_one, emit_jcc_exit_x64, encode_indirect_call_target_x64,
-    encode_indirect_jump_target_x64, relocate_block,
+    decode_one, emit_conditional_exit, encode_indirect_call_target_x64,
+    encode_indirect_jump_target_x64, near_return_cleanup, relocate_block,
 };
 use mbdi_arch_runtime::x64_gate::{X64Gate, X64GuestState};
 use mbdi_engine::{
@@ -11,13 +15,13 @@ use mbdi_engine::{
             BlockOutcome, CachedBlockRuntime, DispatchEvent, DispatchObservation, GuestLocation,
             GuestThreadId,
         },
-        thread_state::{BlockBudgetExhausted, ThreadState},
+        thread_state::ThreadState,
     },
     translation::{
         block::{BasicBlock, BlockExit},
         cache::CachedBlock,
         encode::encode_dispatch_block,
-        source::CodeRegion,
+        source::{CodeRegion, CodeSource},
     },
 };
 use platform_windows::{
@@ -28,12 +32,16 @@ use platform_windows::{
 struct WindowsX64Runtime {
     gate: X64Gate,
     stop_ip: u64,
-    remaining_blocks: Option<usize>,
+    max_blocks: Option<usize>,
 }
 
 impl CachedBlockRuntime<ExecutableCode, u64> for WindowsX64Runtime {
     fn guest_thread_id(&self) -> Option<GuestThreadId> {
         Some(GuestThreadId(current_thread_id()))
+    }
+
+    fn block_limit(&self) -> Option<usize> {
+        self.max_blocks
     }
 
     fn encode_block(
@@ -59,15 +67,13 @@ impl CachedBlockRuntime<ExecutableCode, u64> for WindowsX64Runtime {
                         code.extend_from_slice(&self.gate.exit_to(*target));
                     }
                     BlockExit::Conditional { taken, not_taken } => {
-                        let fallthrough_exit = self.gate.exit_to(*not_taken);
-                        let taken_exit = self.gate.exit_to(*taken);
-
-                        emit_jcc_exit_x64(
+                        emit_conditional_exit(
+                            site.bitness,
                             site.original_bytes,
                             site.guest_ip,
                             site.cache_ip,
-                            &fallthrough_exit,
-                            &taken_exit,
+                            &self.gate.exit_to(*not_taken),
+                            &self.gate.exit_to(*taken),
                             code,
                         )?;
                     }
@@ -87,14 +93,16 @@ impl CachedBlockRuntime<ExecutableCode, u64> for WindowsX64Runtime {
                             encode_indirect_jump_target_x64(site.original_bytes, site.guest_ip)?;
                         self.gate.emit_indirect_jump(&load, code);
                     }
-                    BlockExit::Return if site.original_bytes == b"\xC3" => {
-                        code.extend_from_slice(&self.gate.return_to_guest());
+                    BlockExit::Return => {
+                        let cleanup =
+                            near_return_cleanup(site.bitness, site.original_bytes, site.guest_ip)?;
+                        self.gate.emit_return(cleanup, code);
                     }
-                    _ => {
-                        return Err(io::Error::other(format!(
-                            "unsupported x64 block exit at {:#x}",
-                            site.guest_ip,
-                        )));
+                    BlockExit::DirectFarJump { .. } | BlockExit::FarReturn64 => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            format!("unsupported x64 far transfer at {:#x}", site.guest_ip),
+                        ));
                     }
                 }
 
@@ -108,12 +116,6 @@ impl CachedBlockRuntime<ExecutableCode, u64> for WindowsX64Runtime {
         location: GuestLocation,
         block: &CachedBlock<ExecutableCode>,
     ) -> io::Result<BlockOutcome<u64>> {
-        if let Some(remaining) = &mut self.remaining_blocks {
-            *remaining = remaining
-                .checked_sub(1)
-                .ok_or_else(|| io::Error::other(BlockBudgetExhausted { location }))?;
-        }
-
         // SAFETY: The thread state owns this gate and its matching cache.
         // The caller supplies guest code and memory valid for the gate.
         unsafe { self.gate.run(block.code.address()) };
@@ -141,10 +143,10 @@ pub unsafe fn run_x64_region(
     region: &CodeRegion<'_>,
     guest: X64GuestState,
     stop_ip: u64,
-    max_blocks: usize,
+    limits: impl Into<crate::RunLimits>,
 ) -> io::Result<u64> {
     // SAFETY: This function has the same guest requirements as the observed run.
-    unsafe { run_x64_region_with_observer(region, guest, stop_ip, max_blocks, |_| {}) }
+    unsafe { run_x64_region_with_observer(region, guest, stop_ip, limits, |_| {}) }
 }
 
 /// Executes a controlled x64 region and reports dispatch events.
@@ -156,12 +158,12 @@ pub unsafe fn run_x64_region_with_observer(
     region: &CodeRegion<'_>,
     guest: X64GuestState,
     stop_ip: u64,
-    max_blocks: usize,
+    limits: impl Into<crate::RunLimits>,
     mut observe: impl FnMut(DispatchEvent),
 ) -> io::Result<u64> {
     // SAFETY: The caller guarantees the requirements of the observed run.
     unsafe {
-        run_x64_region_with_observations(region, guest, stop_ip, max_blocks, |observation| {
+        run_x64_region_with_observations(region, guest, stop_ip, limits, |observation| {
             observe(observation.event)
         })
     }
@@ -181,31 +183,56 @@ pub unsafe fn run_x64_region_with_observations(
     region: &CodeRegion<'_>,
     guest: X64GuestState,
     stop_ip: u64,
-    max_blocks: impl Into<Option<usize>>,
+    limits: impl Into<crate::RunLimits>,
     observe: impl FnMut(DispatchObservation),
 ) -> io::Result<u64> {
-    if region.bitness != 64 {
+    // SAFETY: The caller guarantees the requirements of the source-based run.
+    unsafe { run_x64_source_with_observations(region, guest, stop_ip, limits, observe) }
+}
+
+/// Executes controlled x64 code from a source and reports numbered observations.
+///
+/// `stop_ip` is the explicit endpoint. Pass a block count, `None`, or
+/// [`crate::RunLimits`] to configure execution and cache limits separately.
+///
+/// # Safety
+/// The caller must keep the guest stack and all memory accessed by the guest
+/// valid and usable in the calling process for the entire run. The code must
+/// stay within the supported x64 integer profile and reach the generated exits
+/// without faults, unwinding, reentrancy, or unmediated control transfers.
+pub unsafe fn run_x64_source_with_observations(
+    source: &impl CodeSource,
+    guest: X64GuestState,
+    stop_ip: u64,
+    limits: impl Into<crate::RunLimits>,
+    observe: impl FnMut(DispatchObservation),
+) -> io::Result<u64> {
+    let limits = limits.into();
+    let entry = source.entry();
+    if entry.bitness != 64 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Windows x64 execution requires a 64-bit region",
         ));
     }
 
-    if region.start_address == stop_ip {
+    if entry.guest_ip == stop_ip {
         return Ok(guest.rax);
     }
 
     let runtime = WindowsX64Runtime {
         gate: X64Gate::new(guest),
         stop_ip,
-        remaining_blocks: max_blocks.into(),
+        max_blocks: limits.max_blocks,
     };
 
-    ThreadState::<ExecutableCode, _>::new(runtime).run(
-        region,
-        page_size(),
-        decode_one,
-        CodeMemory::allocate,
-        observe,
-    )
+    ThreadState::<ExecutableCode, _>::new(runtime)
+        .with_cache_limit(limits.max_cached_blocks)
+        .run(
+            source,
+            page_size(),
+            decode_one,
+            CodeMemory::allocate,
+            observe,
+        )
 }

@@ -1,5 +1,7 @@
 use mbdi_interfaces::isa::{ControlFlow, DecodedInstruction};
 
+pub use mbdi_interfaces::isa::BlockExit;
+
 #[derive(Debug)]
 pub enum BlockError<E> {
     Decode(E),
@@ -79,16 +81,4 @@ pub fn build_block<E>(
     }
 
     Err(BlockError::MissingTerminator)
-}
-
-#[derive(Debug)]
-pub enum BlockExit {
-    Conditional { taken: u64, not_taken: u64 },
-    DirectJump { target: u64 },
-    IndirectJump,
-    DirectCall { target: u64, return_address: u64 },
-    DirectFarJump { selector: u16, offset: u32 },
-    IndirectCall { return_address: u64 },
-    FarReturn64,
-    Return,
 }

@@ -1,6 +1,7 @@
 use std::{
     fmt::{self, Debug},
     io,
+    num::NonZeroUsize,
 };
 
 use mbdi_interfaces::{
@@ -24,6 +25,13 @@ impl<C, R> ThreadState<C, R> {
             cache: CodeCache::default(),
             runtime,
         }
+    }
+
+    /// Bound resident blocks independently of the number of execution steps.
+    /// Pass `None` for no cache eviction.
+    pub fn with_cache_limit(mut self, limit: impl Into<Option<NonZeroUsize>>) -> Self {
+        self.cache = CodeCache::with_limit(limit);
+        self
     }
 
     pub fn run<W, DecodeError, T>(
@@ -60,7 +68,7 @@ impl fmt::Display for BlockBudgetExhausted {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "block budget exhaused at {:#x} in {}-bit mode",
+            "block budget exhausted at {:#x} in {}-bit mode",
             self.location.guest_ip, self.location.bitness
         )
     }

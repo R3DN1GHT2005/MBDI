@@ -68,32 +68,6 @@ fn translate_block_with_encoder<W: WritableCode>(
     ))
 }
 
-pub fn prepare_block<'cache, W, DecodeError>(
-    cache: &'cache mut CodeCache<W::Executable>,
-    source: BlockSource<'_>,
-    page_size: usize,
-    initial_capacity: usize,
-    decode_one: impl FnMut(&[u8], u32, u64) -> Result<DecodedInstruction, DecodeError>,
-    allocate: impl FnMut(usize) -> io::Result<W>,
-    mut relocate: impl FnMut(&[u8], u32, u64, u64) -> io::Result<Vec<u8>>,
-) -> io::Result<&'cache CachedBlock<W::Executable>>
-where
-    W: WritableCode,
-    DecodeError: Debug,
-{
-    prepare_block_with_encoder(
-        cache,
-        source,
-        page_size,
-        initial_capacity,
-        decode_one,
-        allocate,
-        |block, bytes, destination| {
-            relocate(bytes, block.bitness, block.start_address, destination)
-        },
-    )
-}
-
 pub fn prepare_block_with_encoder<'cache, W, DecodeError>(
     cache: &'cache mut CodeCache<W::Executable>,
     source: BlockSource<'_>,
@@ -107,23 +81,24 @@ where
     W: WritableCode,
     DecodeError: Debug,
 {
-    cache.get_or_translate(source.bitness, source.guest_ip, || {
+    cache.get_or_translate_source(source.bitness, source.guest_ip, source.bytes, || {
         let block = build_block(source.bytes, source.bitness, source.guest_ip, decode_one)
-            .map_err(|err| io::Error::other(format!("block construction failed: {err:?}")))?;
-
+            .map_err(|error| io::Error::other(format!("block construction failed: {error:?}")))?;
         let block_len: usize = block
             .instructions
             .iter()
             .map(|instruction| usize::from(instruction.length))
             .sum();
+        let block_bytes = &source.bytes[..block_len];
 
-        translate_block_with_encoder(
+        let (code, exit) = translate_block_with_encoder(
             block,
-            &source.bytes[..block_len],
+            block_bytes,
             page_size,
             initial_capacity,
             allocate,
             encode,
-        )
+        )?;
+        Ok((code, exit, block_bytes))
     })
 }

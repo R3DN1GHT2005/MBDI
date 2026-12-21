@@ -59,7 +59,8 @@ fn observes_two_completed_x64_blocks_in_order() -> std::io::Result<()> {
     use mbdi_engine::execution::dispatcher::{
         DispatchEvent, DispatchObservation, GuestLocation, GuestThreadId,
     };
-    use mbdi_host::windows_x64::run_x64_region_with_observations;
+    use mbdi_engine::translation::source::CodeImage;
+    use mbdi_host::windows_x64::run_x64_source_with_observations;
     use mbdi_observer::ObservationBuffer;
     use platform_windows::thread::current_thread_id;
 
@@ -71,16 +72,23 @@ fn observes_two_completed_x64_blocks_in_order() -> std::io::Result<()> {
     const STOP: u64 = START + 18;
 
     let bytes = [
+        0xCC, // Padding before the explicit guest entry.
         0x48, 0xB8, 0x29, 0, 0, 0, 1, 0, 0, 0, // +0: mov rax, 0x1_0000_0029
         0xEB, 0x00, // +10: jmp +12
         0x48, 0x83, 0xC0, 1, // +12: add rax, 1
         0xEB, 0x00, // +16: jmp +18
     ];
 
-    let region = CodeRegion {
-        start_address: START,
-        bitness: 64,
-        bytes: &bytes,
+    let source = CodeImage {
+        entry: GuestLocation {
+            guest_ip: START,
+            bitness: 64,
+        },
+        regions: &[CodeRegion {
+            start_address: START - 1,
+            bitness: 64,
+            bytes: &bytes,
+        }],
     };
 
     let mut stack = Box::new(GuestStack([0; 64]));
@@ -97,7 +105,7 @@ fn observes_two_completed_x64_blocks_in_order() -> std::io::Result<()> {
     // SAFETY: The fixture owns the guest stack, and both blocks use
     // supported instructions and controlled exits.
     let result = unsafe {
-        run_x64_region_with_observations(&region, guest, STOP, None, |observation| {
+        run_x64_source_with_observations(&source, guest, STOP, None, |observation| {
             callback_thread_ids.push(current_thread_id());
             buffer.record(observation);
         })

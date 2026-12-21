@@ -4,8 +4,5 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-iced-x86 = "1.21"
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "block_encoder", "instr_info"] }
 mbdi-interfaces = { path = "../../../interfaces" }
-
-[dev-dependencies]
-object = "0.36"

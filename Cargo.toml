@@ -6,6 +6,7 @@ members = [
     "plugins/infrastructure/platform-windows",
     "plugins/infrastructure/arch-runtime",
     "tools/host",
-    "plugins/external/observer"
+    "plugins/external/observer",
+    "runtime/execution",
 ]
 resolver = "3"

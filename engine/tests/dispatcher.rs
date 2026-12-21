@@ -8,104 +8,17 @@ use mbdi_engine::{
     execution::dispatcher::{BlockOutcome, GuestLocation, dispatch},
     translation::{
         block::BlockExit,
+        cache::CodeCache,
         encode::encode_dispatch_block,
+        source::CodeRegion,
         translate::{BlockSource, prepare_block_with_encoder},
     },
-};
-use mbdi_engine::{
-    execution::{
-        context::{X64EaxContext, execute_eax_block},
-        dispatcher::dispatch_region,
-    },
-    translation::{cache::CodeCache, source::CodeRegion},
 };
 use platform_windows::executable::{CodeMemory, ExecutableCode, page_size};
 
 #[test]
-fn carries_guest_eax_between_cached_blocks() {
-    const FIRST: u64 = 0x1000;
-    const SECOND: u64 = 0x1007;
-
-    let original = [
-        0xB8, 5, 0, 0, 0, // 0x1000: mov eax, 5
-        0xEB, 0x00, // 0x1005: jmp 0x1007
-        0x83, 0xC0, 0x03, // 0x1007: add eax, 3
-        0xC3, // 0x100a: ret
-    ];
-
-    let region = CodeRegion {
-        start_address: FIRST,
-        bitness: 64,
-        bytes: &original,
-    };
-
-    let mut cache = CodeCache::<ExecutableCode>::default();
-    let mut context = X64EaxContext::default();
-    let mut visited = Vec::new();
-
-    let result = dispatch_region(
-        &region,
-        &mut cache,
-        page_size(),
-        decode_one,
-        CodeMemory::allocate,
-        |bytes, _bitness, source, _destination| {
-            // Emitem manual doar cele două blocuri cunoscute ale testului.
-            // Metadata BlockExit vine în continuare din codul guest original.
-            match (source, bytes) {
-                (FIRST, [0xB8, 5, 0, 0, 0, 0xEB, 0x00]) => {
-                    // mov eax, 5; ret
-                    Ok(vec![0xB8, 5, 0, 0, 0, 0xC3])
-                }
-                (SECOND, [0x83, 0xC0, 0x03, 0xC3]) => {
-                    // mov eax, ecx; add eax, 3; ret
-                    Ok(vec![0x89, 0xC8, 0x83, 0xC0, 0x03, 0xC3])
-                }
-                _ => Err(io::Error::other("unexpected guest block")),
-            }
-        },
-        |location, block| {
-            visited.push((location.guest_ip, context.eax));
-
-            // Aici se apelează funcția din engine.
-            execute_eax_block(&mut context, location, &block.exit, |eax_in| {
-                // SAFETY: The cache owns the executable allocation. The
-                // emitter above only publishes the two known function bodies.
-                let eax_out = unsafe {
-                    let run: unsafe extern "C" fn(u32) -> u32 =
-                        std::mem::transmute(block.code.address() as usize);
-                    run(eax_in)
-                };
-
-                Ok(eax_out)
-            })
-        },
-    )
-    .expect("dispatch failed");
-
-    assert_eq!(visited, [(FIRST, 0), (SECOND, 5)]);
-    assert_eq!(result, 8);
-    assert_eq!(context.eax, 8);
-}
-
-#[cfg(all(windows, target_arch = "x86_64"))]
-#[test]
 fn runs_a_guest_loop_with_a_native_jcc() -> std::io::Result<()> {
-    use std::io;
-
-    use isa::{decode_one, emit_jcc_exit_x64, relocate_block};
-    use mbdi_arch_runtime::x64_gate::{X64Gate, X64GuestState};
-    use mbdi_engine::{
-        execution::dispatcher::{BlockOutcome, GuestLocation, dispatch},
-        translation::{
-            block::BlockExit,
-            cache::CodeCache,
-            encode::encode_dispatch_block,
-            source::CodeRegion,
-            translate::{BlockSource, prepare_block_with_encoder},
-        },
-    };
-    use platform_windows::executable::{CodeMemory, ExecutableCode, page_size};
+    use isa::emit_jcc_exit_x64;
 
     const FIRST: u64 = 0x1000;
     const LOOP_HEAD: u64 = 0x1006;
@@ -229,7 +142,6 @@ fn runs_a_guest_loop_with_a_native_jcc() -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
 #[test]
 fn runs_nested_guest_calls_on_the_guest_stack() -> std::io::Result<()> {
     const START: u64 = 0x1000;
@@ -358,22 +270,10 @@ fn runs_nested_guest_calls_on_the_guest_stack() -> std::io::Result<()> {
 
     Ok(())
 }
-#[cfg(all(windows, target_arch = "x86_64"))]
+
 #[test]
 fn follows_indirect_calls_from_register_and_memory() -> std::io::Result<()> {
-    use isa::{decode_one, encode_indirect_call_target_x64, relocate_block};
-    use mbdi_engine::{
-        execution::dispatcher::{BlockOutcome, GuestLocation, dispatch},
-        translation::{
-            block::BlockExit,
-            cache::CodeCache,
-            encode::encode_dispatch_block,
-            source::CodeRegion,
-            translate::{BlockSource, prepare_block_with_encoder},
-        },
-    };
-    use platform_windows::executable::{CodeMemory, ExecutableCode, page_size};
-    use std::io;
+    use isa::encode_indirect_call_target_x64;
 
     #[repr(C)]
     struct Program {
@@ -510,23 +410,13 @@ fn follows_indirect_calls_from_register_and_memory() -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
 #[test]
 fn follows_indirect_jumps_without_pushing_a_return_address() -> std::io::Result<()> {
-    use isa::{decode_one, encode_indirect_jump_target_x64, relocate_block};
+    use isa::encode_indirect_jump_target_x64;
     use mbdi_engine::{
-        execution::dispatcher::{
-            BlockOutcome, CachedBlockRuntime, GuestLocation, dispatch_cached_region,
-        },
-        translation::{
-            block::{BasicBlock, BlockExit},
-            cache::{CachedBlock, CodeCache},
-            encode::encode_dispatch_block,
-            source::CodeRegion,
-        },
+        execution::dispatcher::{CachedBlockRuntime, dispatch_cached_region},
+        translation::{block::BasicBlock, cache::CachedBlock},
     };
-    use platform_windows::executable::{CodeMemory, ExecutableCode, page_size};
-    use std::io;
 
     #[repr(C)]
     struct Program {

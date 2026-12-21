@@ -146,9 +146,21 @@ impl X64Gate {
         // Save guest RAX before using it as scratch.
         code[..10].copy_from_slice(&jump[..10]);
         code[10] = 0x58; //pop rax
-        //Start at the store to next_guest_ip, after the imediate load.
+        // Start at the store to next_guest_ip, after the immediate load.
         code[11..].copy_from_slice(&jump[20..]);
         code
+    }
+
+    pub fn emit_return(&self, cleanup: u16, code: &mut Vec<u8>) {
+        let exit = self.return_to_guest();
+        // The first 11 bytes save guest RAX and pop the return address into RAX.
+        code.extend_from_slice(&exit[..11]);
+        if cleanup != 0 {
+            // lea rsp, [rsp + disp32] leaves the guest flags intact.
+            code.extend_from_slice(&[0x48, 0x8D, 0xA4, 0x24]);
+            code.extend_from_slice(&u32::from(cleanup).to_le_bytes());
+        }
+        code.extend_from_slice(&exit[11..]);
     }
 
     pub fn emit_indirect_call(&self, target_load: &[u8], return_address: u64, code: &mut Vec<u8>) {

@@ -1,0 +1,18 @@
+[package]
+name = "mbdi-runtime-execution"
+version = "0.1.0"
+edition = "2024"
+
+[target.'cfg(all(windows, any(target_arch = "x86", target_arch = "x86_64")))'.dependencies]
+isa = { path = "../../plugins/infrastructure/isa" }
+mbdi-arch-runtime = { path = "../../plugins/infrastructure/arch-runtime" }
+mbdi-engine = { path = "../../engine" }
+mbdi-interfaces = { path = "../../interfaces" }
+platform-windows = { path = "../../plugins/infrastructure/platform-windows" }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }

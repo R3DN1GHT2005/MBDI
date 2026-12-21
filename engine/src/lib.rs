@@ -1,6 +1,3 @@
 pub mod execution;
+pub mod module_loader;
 pub mod translation;
-
-pub fn abi_version() -> u32 {
-    1
-}

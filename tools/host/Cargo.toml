@@ -3,14 +3,22 @@ name = "mbdi-host"
 version = "0.1.0"
 edition = "2024"
 
-[dependencies]
-mbdi-engine= {path="../../engine"}
-isa={path= "../../plugins/infrastructure/isa"}
-object="0.36"
+[[bin]]
+name = "mbdi"
+path = "src/main.rs"
 
-[target.'cfg(all(windows, any(target_arch = "x86", target_arch = "x86_64")))'.dependencies]
-mbdi-arch-runtime = { path = "../../plugins/infrastructure/arch-runtime" }
+[dependencies]
+mbdi-interfaces = { path = "../../interfaces" }
+
+[target.'cfg(windows)'.dependencies]
 platform-windows = { path = "../../plugins/infrastructure/platform-windows" }
 
-[dev-dependencies]
+[target.'cfg(all(windows, any(target_arch = "x86", target_arch = "x86_64")))'.dependencies]
+mbdi-runtime-execution = { path = "../../runtime/execution" }
+
+[target.'cfg(all(windows, any(target_arch = "x86", target_arch = "x86_64")))'.dev-dependencies]
+mbdi-arch-runtime = { path = "../../plugins/infrastructure/arch-runtime" }
+mbdi-engine = { path = "../../engine" }
+
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dev-dependencies]
 mbdi-observer = { path = "../../plugins/external/observer" }

@@ -1,22 +1,5 @@
-use iced_x86::{
-    Decoder, DecoderOptions, FlowControl, Formatter, IcedError, IntelFormatter, Mnemonic, OpKind,
-};
+use iced_x86::{Decoder, DecoderOptions, FlowControl, IcedError, Mnemonic, OpKind};
 use mbdi_interfaces::isa::{ControlFlow, DecodedInstruction};
-
-pub fn decode(bytes: &[u8], bitness: u32, rip: u64) -> Result<Vec<(u64, String)>, IcedError> {
-    let mut decoder = Decoder::try_with_ip(bitness, bytes, rip, DecoderOptions::NONE)?;
-    let mut formatter = IntelFormatter::new();
-    let mut lines = Vec::new();
-    for instruction in decoder.iter() {
-        if instruction.is_invalid() {
-            break;
-        }
-        let mut assembly = String::new();
-        formatter.format(&instruction, &mut assembly);
-        lines.push((instruction.ip(), assembly));
-    }
-    Ok(lines)
-}
 
 #[derive(Debug)]
 pub enum DecodeError {
